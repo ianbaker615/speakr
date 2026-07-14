@@ -2245,6 +2245,19 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                     # Don't fail transcription if auto-labelling fails
                     current_app.logger.warning(f"Failed to apply auto speaker labelling: {auto_label_err}")
 
+            # Reduce the stored transcript at the source (strip filler, fix misspellings,
+            # collapse verbose phrasing). Runs before summarization so the LLM summary also
+            # sees the smaller transcript. Failure-safe: any error leaves the already-committed
+            # transcript untouched and the pipeline continues.
+            try:
+                from src.services.transcript_reduction import reduce_recording_transcription
+                if reduce_recording_transcription(recording):
+                    db.session.commit()
+                    current_app.logger.info(f"Reduced transcript for recording {recording_id}")
+            except Exception as reduce_err:
+                db.session.rollback()
+                current_app.logger.warning(f"Transcript reduction skipped for {recording_id}: {reduce_err}")
+
             # Check if auto-summarization is disabled (admin setting or user preference)
             admin_setting = SystemSetting.get_setting('disable_auto_summarization', False)
             admin_disabled = admin_setting if isinstance(admin_setting, bool) else str(admin_setting).lower() == 'true'
