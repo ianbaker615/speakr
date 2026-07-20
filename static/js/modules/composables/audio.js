@@ -9,7 +9,7 @@ import * as ServerSessions from '../db/server-recording-sessions.js';
 
 export function useAudio(state, utils) {
     const {
-        isRecording, mediaRecorder, audioContext, analyser, micAnalyser, systemAnalyser,
+        isRecording, isPaused, mediaRecorder, audioContext, analyser, micAnalyser, systemAnalyser,
         audioChunks, recordingTime, recordingInterval, recordingMode, audioBlobURL,
         estimatedFileSize, actualBitrate, recordingNotes, recordingQuality,
         maxRecordingMB, fileSizeWarningShown, sizeCheckInterval, recordingDisclaimer,
@@ -798,6 +798,7 @@ export function useAudio(state, utils) {
             // smaller = finer crash recovery, larger = less server load.
             recorder.start(_recordingChunkMs());
             isRecording.value = true;
+            isPaused.value = false;
             // Switch to recording view immediately so pending wake-lock/notification awaits don't block Safari rendering
             currentView.value = 'recording';
             // Dismiss the upload modal while the recording view is on
@@ -814,6 +815,9 @@ export function useAudio(state, utils) {
             const maxHoursAttr = appEl?.dataset?.recordingMaxHours;
             const recordingMaxSeconds = Math.max(60, parseFloat(maxHoursAttr || '8') * 3600);
             recordingInterval.value = setInterval(() => {
+                // Freeze the clock while paused (recorder is suspended, no
+                // audio is being captured, so elapsed time must not advance).
+                if (isPaused.value) return;
                 recordingTime.value++;
                 if (recordingTime.value >= recordingMaxSeconds) {
                     stopRecording();
@@ -866,11 +870,62 @@ export function useAudio(state, utils) {
         }
     };
 
+    // Pause an in-progress recording. Suspends the MediaRecorder (no audio is
+    // captured while paused) without finalizing the take; the paused span is
+    // simply omitted from the resulting file. Freezes the timer and stops the
+    // visualizer so it doesn't animate flat bars on a suspended stream, and
+    // releases the wake lock (re-acquired on resume).
+    const pauseRecording = async () => {
+        if (!mediaRecorder.value || !isRecording.value || isPaused.value) return;
+        if (mediaRecorder.value.state !== 'recording') return;
+
+        mediaRecorder.value.pause();
+        isPaused.value = true;
+
+        // Stop the visualizer animation loop.
+        cancelAnimationFrame(animationFrameId.value);
+        animationFrameId.value = null;
+
+        await releaseWakeLock();
+
+        if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+            navigator.serviceWorker.controller.postMessage({
+                type: 'RECORDING_STATE',
+                isRecording: true,
+                paused: true
+            });
+        }
+    };
+
+    // Resume a paused recording. The same MediaRecorder continues, appending to
+    // the existing chunk/server-session stream so the take stays one file.
+    const resumeRecording = async () => {
+        if (!mediaRecorder.value || !isPaused.value) return;
+        if (mediaRecorder.value.state !== 'paused') return;
+
+        mediaRecorder.value.resume();
+        isPaused.value = false;
+
+        // Restart the visualizer loop.
+        drawVisualizers();
+
+        await acquireWakeLock();
+
+        if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+            navigator.serviceWorker.controller.postMessage({
+                type: 'RECORDING_STATE',
+                isRecording: true,
+                paused: false
+            });
+        }
+    };
+
     // Stop recording
     const stopRecording = async () => {
         if (mediaRecorder.value && isRecording.value) {
             mediaRecorder.value.stop();
             isRecording.value = false;
+            isPaused.value = false;
             _detachVideoPreview();
 
             // Clear the recording timer
@@ -1340,7 +1395,7 @@ export function useAudio(state, utils) {
 
     // Draw visualizers
     const drawVisualizers = () => {
-        if (!isRecording.value) {
+        if (!isRecording.value || isPaused.value) {
             if (animationFrameId.value) {
                 cancelAnimationFrame(animationFrameId.value);
                 animationFrameId.value = null;
@@ -1360,7 +1415,7 @@ export function useAudio(state, utils) {
 
     // Update file size estimate
     const updateFileSizeEstimate = () => {
-        if (!isRecording.value || !audioChunks.value.length) return;
+        if (!isRecording.value || isPaused.value || !audioChunks.value.length) return;
 
         // Include bytes already uploaded before a resume so the estimate (and
         // the derived bitrate) reflect the whole recording, not just the new
@@ -1479,6 +1534,8 @@ export function useAudio(state, utils) {
 
     return {
         startRecording,
+        pauseRecording,
+        resumeRecording,
         stopRecording,
         discardRecording,
         normalizeLiveMediaDuration,
